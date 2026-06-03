@@ -322,3 +322,201 @@ def test_make_processed_dataset_high_risk_not_all_same(sample_transactions):
     assert processed["is_high_risk"].nunique() == 2, (
         "Expected both 0 and 1 labels to be assigned"
     )
+
+
+# ---------------------------------------------------------------------------
+# train.py helpers  (Task 5)
+# ---------------------------------------------------------------------------
+
+import mlflow  # noqa: E402
+from src.train import (  # noqa: E402
+    prepare_data,
+    evaluate_model,
+    train_and_log,
+    run_experiment,
+    MODEL_CATALOGUE,
+)
+
+
+@pytest.fixture
+def large_transactions():
+    """Synthetic transaction dataset large enough for stratified train/test splits."""
+    rng = np.random.default_rng(0)
+    N, n_cust = 600, 60
+    return pd.DataFrame({
+        "TransactionId":        [f"T{i}" for i in range(N)],
+        "CustomerId":           [f"C{rng.integers(1, n_cust)}" for _ in range(N)],
+        "TransactionStartTime": pd.date_range("2018-11-01", periods=N, freq="2h"),
+        "Amount":               rng.lognormal(5.5, 1.5, N).round(2),
+        "Value":                rng.lognormal(5.5, 1.5, N).round(2),
+        "ProductId":            [f"P{rng.integers(1, 10)}" for _ in range(N)],
+        "ProductCategory":      rng.choice(["airtime", "data_bundles", "utility_bill", "movies"], N),
+        "ChannelId":            rng.choice(["ChannelId_1", "ChannelId_2", "ChannelId_3"], N),
+        "FraudResult":          (rng.random(N) < 0.015).astype(int),
+    })
+
+
+@pytest.fixture
+def processed_df(large_transactions):
+    """Customer-level processed DataFrame with is_high_risk target."""
+    return make_processed_dataset(large_transactions, n_clusters=3)
+
+
+# ── prepare_data ─────────────────────────────────────────────────────────────
+
+def test_prepare_data_shapes(processed_df):
+    X_train, X_test, y_train, y_test = prepare_data(processed_df, test_size=0.25)
+    total = len(processed_df)
+    assert len(X_train) + len(X_test) == total
+    assert len(y_train) == len(X_train)
+    assert len(y_test) == len(X_test)
+
+
+def test_prepare_data_no_target_in_features(processed_df):
+    X_train, X_test, y_train, y_test = prepare_data(processed_df)
+    assert "is_high_risk" not in X_train.columns
+    assert "is_high_risk" not in X_test.columns
+
+
+def test_prepare_data_no_customer_id_in_features(processed_df):
+    X_train, X_test, _, _ = prepare_data(processed_df)
+    assert "CustomerId" not in X_train.columns
+
+
+def test_prepare_data_target_is_binary(processed_df):
+    _, _, y_train, y_test = prepare_data(processed_df)
+    assert set(y_train.unique()).issubset({0, 1})
+    assert set(y_test.unique()).issubset({0, 1})
+
+
+def test_prepare_data_no_nulls_in_features(processed_df):
+    X_train, X_test, _, _ = prepare_data(processed_df)
+    assert X_train.isnull().sum().sum() == 0
+    assert X_test.isnull().sum().sum() == 0
+
+
+def test_prepare_data_reproducible(processed_df):
+    X1, _, y1, _ = prepare_data(processed_df, random_state=0)
+    X2, _, y2, _ = prepare_data(processed_df, random_state=0)
+    pd.testing.assert_frame_equal(X1, X2)
+    pd.testing.assert_series_equal(y1, y2)
+
+
+# ── evaluate_model ────────────────────────────────────────────────────────────
+
+def test_evaluate_model_returns_five_metrics(processed_df):
+    from sklearn.dummy import DummyClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    X_train, X_test, y_train, y_test = prepare_data(processed_df)
+    dummy = Pipeline([
+        ("scaler", StandardScaler()),
+        ("model", DummyClassifier(strategy="most_frequent")),
+    ])
+    dummy.fit(X_train, y_train)
+    metrics = evaluate_model(dummy, X_test, y_test)
+    assert set(metrics.keys()) == {"accuracy", "precision", "recall", "f1", "roc_auc"}
+
+
+def test_evaluate_model_values_in_range(processed_df):
+    from sklearn.dummy import DummyClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    X_train, X_test, y_train, y_test = prepare_data(processed_df)
+    dummy = Pipeline([
+        ("scaler", StandardScaler()),
+        ("model", DummyClassifier(strategy="stratified", random_state=0)),
+    ])
+    dummy.fit(X_train, y_train)
+    metrics = evaluate_model(dummy, X_test, y_test)
+    for name, val in metrics.items():
+        assert 0.0 <= val <= 1.0, f"{name}={val} is outside [0, 1]"
+
+
+# ── train_and_log ─────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def train_test_split_fixture(processed_df):
+    return prepare_data(processed_df, test_size=0.25, random_state=0)
+
+
+def _mlflow_uri(tmp_path) -> str:
+    """Return a file:// MLflow tracking URI (works on all platforms with MLFLOW_ALLOW_FILE_STORE=true)."""
+    from pathlib import Path
+    return Path(tmp_path).joinpath("mlruns").as_uri()
+
+
+def test_train_and_log_returns_three_items(tmp_path, train_test_split_fixture):
+    mlflow.set_tracking_uri(_mlflow_uri(tmp_path))
+    X_train, X_test, y_train, y_test = train_test_split_fixture
+    result = train_and_log(
+        X_train, X_test, y_train, y_test,
+        model_name="logistic_regression",
+        experiment_name="test_exp",
+        tune=False,
+    )
+    pipeline, metrics, run_id = result
+    assert pipeline is not None
+    assert isinstance(metrics, dict)
+    assert isinstance(run_id, str)
+
+
+def test_train_and_log_metrics_keys(tmp_path, train_test_split_fixture):
+    mlflow.set_tracking_uri(_mlflow_uri(tmp_path))
+    X_train, X_test, y_train, y_test = train_test_split_fixture
+    _, metrics, _ = train_and_log(
+        X_train, X_test, y_train, y_test,
+        model_name="decision_tree",
+        experiment_name="test_exp",
+        tune=False,
+    )
+    assert set(metrics.keys()) == {"accuracy", "precision", "recall", "f1", "roc_auc"}
+
+
+def test_train_and_log_mlflow_run_logged(tmp_path, train_test_split_fixture):
+    tracking_uri = _mlflow_uri(tmp_path)
+    mlflow.set_tracking_uri(tracking_uri)
+    X_train, X_test, y_train, y_test = train_test_split_fixture
+    _, _, run_id = train_and_log(
+        X_train, X_test, y_train, y_test,
+        model_name="logistic_regression",
+        experiment_name="test_exp_check",
+        tune=False,
+    )
+    client = mlflow.tracking.MlflowClient(tracking_uri=tracking_uri)
+    run = client.get_run(run_id)
+    assert run.info.status == "FINISHED"
+    assert "test_roc_auc" in run.data.metrics
+    assert "train_roc_auc" in run.data.metrics
+
+
+def test_train_and_log_invalid_model_raises(tmp_path, train_test_split_fixture):
+    mlflow.set_tracking_uri(_mlflow_uri(tmp_path))
+    X_train, X_test, y_train, y_test = train_test_split_fixture
+    with pytest.raises(ValueError, match="Unknown model"):
+        train_and_log(X_train, X_test, y_train, y_test, model_name="does_not_exist")
+
+
+# ── run_experiment ────────────────────────────────────────────────────────────
+
+def test_run_experiment_returns_results_for_all_models(tmp_path, processed_df):
+    mlflow.set_tracking_uri(_mlflow_uri(tmp_path))
+    selected = ["logistic_regression", "decision_tree"]
+    results = run_experiment(
+        processed_df,
+        experiment_name="test_full_exp",
+        models=selected,
+        tune=False,
+        register_best=False,
+    )
+    assert set(results.keys()) == set(selected)
+    for name, r in results.items():
+        assert "pipeline" in r
+        assert "metrics" in r
+        assert "run_id" in r
+
+
+def test_run_experiment_model_catalogue_not_empty():
+    assert len(MODEL_CATALOGUE) >= 4, "Expected at least 4 models in the catalogue"
