@@ -11,6 +11,7 @@ from src.data_processing import (
     compute_rfm,
     assign_rfm_labels,
     build_features,
+    make_processed_dataset,
     TimeFeatureExtractor,
     CustomerAggregator,
     WoEEncoder,
@@ -255,3 +256,69 @@ def test_build_pipeline_minmax_scale(sample_transactions):
     numeric_non_woe = [c for c in out.columns if not c.endswith("_woe")]
     assert out[numeric_non_woe].min().min() >= -1e-9
     assert out[numeric_non_woe].max().max() <= 1.0 + 1e-9
+
+
+# ---------------------------------------------------------------------------
+# make_processed_dataset  (Task 4)
+# ---------------------------------------------------------------------------
+
+def test_make_processed_dataset_one_row_per_customer(sample_transactions):
+    processed = make_processed_dataset(sample_transactions, n_clusters=2)
+    n_customers = sample_transactions["CustomerId"].nunique()
+    assert processed.shape[0] == n_customers
+
+
+def test_make_processed_dataset_has_is_high_risk(sample_transactions):
+    processed = make_processed_dataset(sample_transactions, n_clusters=2)
+    assert "is_high_risk" in processed.columns
+    assert processed["is_high_risk"].isin([0, 1]).all()
+
+
+def test_make_processed_dataset_has_rfm_columns(sample_transactions):
+    processed = make_processed_dataset(sample_transactions, n_clusters=2)
+    for col in ("Recency", "Frequency", "Monetary", "RFM_Cluster"):
+        assert col in processed.columns, f"Missing column: {col}"
+
+
+def test_make_processed_dataset_has_behavioural_features(sample_transactions):
+    processed = make_processed_dataset(sample_transactions, n_clusters=2)
+    for col in ("total_transactions", "total_amount", "avg_amount",
+                "std_amount", "tenure_days"):
+        assert col in processed.columns, f"Missing column: {col}"
+
+
+def test_make_processed_dataset_no_missing_in_key_cols(sample_transactions):
+    processed = make_processed_dataset(sample_transactions, n_clusters=2)
+    key_cols = ["is_high_risk", "Recency", "Frequency", "Monetary",
+                "total_transactions", "total_amount"]
+    assert processed[key_cols].isnull().sum().sum() == 0
+
+
+def test_make_processed_dataset_reproducible(sample_transactions):
+    """Same random_state must produce identical is_high_risk assignments."""
+    p1 = make_processed_dataset(sample_transactions, n_clusters=2, random_state=7)
+    p2 = make_processed_dataset(sample_transactions, n_clusters=2, random_state=7)
+    pd.testing.assert_series_equal(
+        p1.set_index("CustomerId")["is_high_risk"],
+        p2.set_index("CustomerId")["is_high_risk"],
+    )
+
+
+def test_make_processed_dataset_saves_csv(sample_transactions, tmp_path):
+    output = str(tmp_path / "processed" / "out.csv")
+    processed = make_processed_dataset(
+        sample_transactions, n_clusters=2, output_path=output
+    )
+    import os
+    assert os.path.exists(output)
+    loaded = pd.read_csv(output)
+    assert loaded.shape == processed.shape
+    assert "is_high_risk" in loaded.columns
+
+
+def test_make_processed_dataset_high_risk_not_all_same(sample_transactions):
+    """Both classes should be present when there are enough distinct customers."""
+    processed = make_processed_dataset(sample_transactions, n_clusters=2)
+    assert processed["is_high_risk"].nunique() == 2, (
+        "Expected both 0 and 1 labels to be assigned"
+    )

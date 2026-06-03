@@ -97,6 +97,70 @@ def assign_rfm_labels(rfm: pd.DataFrame, n_clusters: int = 3, random_state: int 
 
 
 # ---------------------------------------------------------------------------
+# Proxy target variable engineering  (Task 4)
+# ---------------------------------------------------------------------------
+
+def make_processed_dataset(
+    df: pd.DataFrame,
+    snapshot_date: pd.Timestamp = None,
+    n_clusters: int = 3,
+    random_state: int = 42,
+    output_path: str = None,
+) -> pd.DataFrame:
+    """
+    Build the processed, customer-level dataset that is ready for model training.
+
+    This function:
+    1. Computes RFM metrics for every ``CustomerId``.
+    2. Scales the RFM features and clusters customers with K-Means (3 clusters).
+    3. Identifies the highest-risk cluster (low frequency, low monetary, high
+       recency) and assigns ``is_high_risk = 1``; all others receive 0.
+    4. Merges the ``is_high_risk`` proxy target back into the customer-level
+       feature table produced by :func:`build_features`.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Raw transaction data (output of :func:`load_data`).
+    snapshot_date : pd.Timestamp, optional
+        Reference date for Recency. Defaults to ``max(TransactionStartTime) + 1 day``.
+    n_clusters : int
+        Number of K-Means clusters. Default 3.
+    random_state : int
+        Seed for K-Means reproducibility.
+    output_path : str, optional
+        If provided, the processed DataFrame is saved as a CSV at this path.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per customer, containing all engineered features and the
+        ``is_high_risk`` binary target column.
+    """
+    # ── Step 1 & 2: RFM + clustering + proxy label ────────────────────────
+    rfm = compute_rfm(df, snapshot_date=snapshot_date)
+    rfm_labeled = assign_rfm_labels(rfm, n_clusters=n_clusters, random_state=random_state)
+
+    # ── Step 3: Customer-level behavioural features ───────────────────────
+    features = build_features(df)
+
+    # ── Step 4: Merge is_high_risk into the feature table ─────────────────
+    processed = features.merge(
+        rfm_labeled[["CustomerId", "Recency", "Frequency", "Monetary",
+                      "RFM_Cluster", "is_high_risk"]],
+        on="CustomerId",
+        how="left",
+    )
+
+    if output_path is not None:
+        import os
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        processed.to_csv(output_path, index=False)
+
+    return processed
+
+
+# ---------------------------------------------------------------------------
 # Legacy feature builder (kept for backward compatibility)
 # ---------------------------------------------------------------------------
 
@@ -479,3 +543,50 @@ def build_pipeline(
         ]
     )
     return pipeline
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(
+        description="Build the processed customer-level dataset with the is_high_risk proxy target."
+    )
+    parser.add_argument(
+        "--input", default="data/raw/data.csv",
+        help="Path to the raw transaction CSV (default: data/raw/data.csv)",
+    )
+    parser.add_argument(
+        "--output", default="data/processed/processed.csv",
+        help="Destination path for the processed CSV (default: data/processed/processed.csv)",
+    )
+    parser.add_argument(
+        "--n-clusters", type=int, default=3,
+        help="Number of K-Means clusters for RFM segmentation (default: 3)",
+    )
+    parser.add_argument(
+        "--random-state", type=int, default=42,
+        help="Random seed for reproducibility (default: 42)",
+    )
+    args = parser.parse_args()
+
+    print(f"Loading data from: {args.input}")
+    raw = load_data(args.input)
+    print(f"  {len(raw):,} transactions, {raw['CustomerId'].nunique():,} unique customers")
+
+    processed = make_processed_dataset(
+        raw,
+        n_clusters=args.n_clusters,
+        random_state=args.random_state,
+        output_path=args.output,
+    )
+
+    n_high_risk = processed["is_high_risk"].sum()
+    pct = 100 * n_high_risk / len(processed)
+    print(f"Processed dataset saved to: {args.output}")
+    print(f"  {len(processed):,} customers  |  {n_high_risk:,} high-risk ({pct:.1f}%)")
+    print(f"  Columns: {processed.columns.tolist()}")
