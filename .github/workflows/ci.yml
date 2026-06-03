@@ -23,6 +23,8 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run unit tests
+        env:
+          MLFLOW_ALLOW_FILE_STORE: "true"
         run: pytest tests/ -v --tb=short
 
       - name: Lint with flake8
@@ -39,3 +41,12 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t credit-risk-model:${{ github.sha }} .
+
+      - name: Smoke-test container starts
+        run: |
+          docker run --rm -d --name api_smoke \
+            -p 8000:8000 \
+            credit-risk-model:${{ github.sha }}
+          sleep 5
+          curl --fail http://localhost:8000/health
+          docker stop api_smoke

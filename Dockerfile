@@ -8,10 +8,20 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy source code
 COPY src/ ./src/
-COPY models/ ./models/
 
-ENV MODEL_PATH=models/credit_risk_model.pkl
+# Optional: copy a pre-trained model for file-based fallback
+# (bind-mount models/ at runtime, or rely on MLflow registry instead)
+# COPY models/ ./models/
+
 ENV PYTHONPATH=/app
+
+# MLflow model registry settings (override at runtime)
+ENV MLFLOW_TRACKING_URI=""
+ENV REGISTERED_MODEL_NAME=credit_risk_best_model
+ENV MODEL_STAGE=latest
+
+# Fallback: local model file
+ENV MODEL_PATH=models/credit_risk_model.pkl
 
 EXPOSE 8000
 
